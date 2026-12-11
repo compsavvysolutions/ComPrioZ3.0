@@ -1,0 +1,122 @@
+name: Build ComPrioZ Android
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+permissions:
+  contents: read
+concurrency:
+  group: comprioz-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ci-logs"
+          if [[ -f settings.gradle && -f app/build.gradle ]]; then
+            project="$GITHUB_WORKSPACE"
+          else
+            mapfile -t candidates < <(find "$GITHUB_WORKSPACE" -mindepth 2 -maxdepth 2 -name settings.gradle -type f | sort)
+            if [[ ${#candidates[@]} -ne 1 ]]; then
+              echo '::error::Expected exactly one Android project at the root or one folder below it. Extract the ZIP first.'
+              ls -la; find . -maxdepth 2 -type f | sort; exit 1
+            fi
+            project="$(dirname "${candidates[0]}")"
+          fi
+          for f in settings.gradle build.gradle gradle.properties app/build.gradle app/src/main/AndroidManifest.xml tests/VoiceParserTest.java tests/CredentialCodecTest.java; do
+            if [[ ! -f "$project/$f" ]]; then echo "::error::Missing $f in $project"; exit 1; fi
+          done
+          echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+          echo "Project: $project" | tee "$GITHUB_WORKSPACE/ci-logs/preflight.log"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -o pipefail
+          sdkmanager --install 'platforms;android-36' 'build-tools;35.0.0' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/sdk-install.log"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -o pipefail
+          { java -version; gradle --version; echo "ANDROID_HOME=$ANDROID_HOME"; } 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/toolchain.log"
+      - name: Standalone Java checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          mkdir -p "$RUNNER_TEMP/comprioz-tests"
+          javac --release 17 -encoding UTF-8 -d "$RUNNER_TEMP/comprioz-tests" app/src/main/java/com/compsavvy/comprioz/VoiceParser.java app/src/main/java/com/compsavvy/comprioz/CredentialCodec.java tests/VoiceParserTest.java tests/CredentialCodecTest.java
+          { java -cp "$RUNNER_TEMP/comprioz-tests" VoiceParserTest; java -cp "$RUNNER_TEMP/comprioz-tests" CredentialCodecTest; } 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/core-tests.log"
+      - name: Compile and assemble debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace --console=plain :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/assemble.log"
+      - name: Android unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace --console=plain :app:testDebugUnitTest 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/unit-tests.log"
+      - name: Strict Android lint
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace --console=plain :app:lintDebug 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/lint.log"
+      - name: Verify APK and prepare artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test -s "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$GITHUB_WORKSPACE/ci-logs/apk-signature.log"
+          "$tools/aapt" dump badging "$apk" > "$GITHUB_WORKSPACE/ci-logs/apk-badging.log"
+          grep -F "package: name='com.compsavvy.comprioz'" "$GITHUB_WORKSPACE/ci-logs/apk-badging.log"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$apk" "$GITHUB_WORKSPACE/dist/ComPrioZ_v2.0.0-debug.apk"
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum ComPrioZ_v2.0.0-debug.apk > SHA256SUMS.txt
+      - name: Upload verified debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComPrioZ-APK
+          path: dist/
+          if-no-files-found: error
+      - name: Collect diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ci-logs"
+          if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR/app/build/reports" ]]; then
+            cp -R "$PROJECT_DIR/app/build/reports" "$GITHUB_WORKSPACE/ci-logs/android-reports"
+          fi
+          if [[ -n "${PROJECT_DIR:-}" && -d "$PROJECT_DIR/app/build/test-results" ]]; then
+            cp -R "$PROJECT_DIR/app/build/test-results" "$GITHUB_WORKSPACE/ci-logs/test-results"
+          fi
+      - name: Upload diagnostics (even on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComPrioZ-build-diagnostics
+          path: ci-logs/
+          if-no-files-found: warn
